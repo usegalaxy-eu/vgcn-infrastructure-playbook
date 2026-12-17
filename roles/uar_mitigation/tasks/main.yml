@@ -1,0 +1,141 @@
+---
+# BPF LSM mitigation for the Linux kernel "UAR" vulnerabilities
+# https://github.com/usegalaxy-eu/issues/issues/1143
+# Based on:
+#   https://sharemd.nikhef.nl/s/eCMxAmL8ay (cases 1-3, superseded by the next one)
+#   https://sharemd.nikhef.nl/s/eHqm28Zo0s (cases 1-4, 6-7)
+#   https://sharemd.nikhef.nl/s/CAhK_o2INB (case 5)
+#
+# A loaded program is pinned at /sys/fs/bpf/<name>. The pins live in memory, so
+# they disappear on reboot; on a node where they are all present and the
+# sources are unchanged, this role changes nothing.
+- name: Apply UAR mitigation
+  when: uar_mitigation_state == "present"
+  block:
+    - name: Check which UAR mitigation programs are loaded
+      ansible.builtin.stat:
+        path: /sys/fs/bpf/{{ item }}
+      loop: "{{ uar_mitigation_programs }}"
+      register: uar_mitigation_pins
+
+    - name: Create UAR mitigation directory
+      ansible.builtin.file:
+        path: "{{ uar_mitigation_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Copy BPF program sources and test scripts
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ uar_mitigation_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ uar_mitigation_programs | product(['.bpf.c']) | map('join') | list
+                + ['test_unwanted_opts.py', 'test_tcp_unspec.py'] }}"
+      register: uar_mitigation_files
+
+    - name: Work out which UAR mitigation programs to (re)load
+      ansible.builtin.set_fact:
+        uar_mitigation_changed: >-
+          {{ uar_mitigation_files.results | selectattr('changed')
+             | map(attribute='item') | select('match', '.*\.bpf\.c$')
+             | map('regex_replace', '\.bpf\.c$', '') | list }}
+        uar_mitigation_missing: >-
+          {{ uar_mitigation_pins.results | rejectattr('stat.exists')
+             | map(attribute='item') | list }}
+
+    - name: Build and load UAR mitigation programs
+      when: (uar_mitigation_missing + uar_mitigation_changed) | length > 0
+      block:
+        # Only on a node that kept running while a source changed
+        - name: Unload outdated UAR mitigation programs
+          ansible.builtin.file:
+            path: /sys/fs/bpf/{{ item }}
+            state: absent
+          loop: "{{ uar_mitigation_changed }}"
+
+        - name: Remove outdated compiled BPF programs
+          ansible.builtin.file:
+            path: "{{ uar_mitigation_dir }}/{{ item }}.bpf.o"
+            state: absent
+          loop: "{{ uar_mitigation_changed }}"
+
+        - name: Install BPF build tools
+          ansible.builtin.dnf:
+            name: "{{ uar_mitigation_packages }}"
+            state: present
+
+        - name: Generate vmlinux.h from the running kernel's BTF
+          ansible.builtin.shell: >-
+            bpftool btf dump file /sys/kernel/btf/vmlinux format c
+            > {{ uar_mitigation_dir }}/vmlinux.h
+          args:
+            creates: "{{ uar_mitigation_dir }}/vmlinux.h"
+
+        - name: Compile BPF programs
+          ansible.builtin.command:
+            cmd: clang -O2 -g -target bpf -c {{ item }}.bpf.c -o {{ item }}.bpf.o
+            chdir: "{{ uar_mitigation_dir }}"
+            creates: "{{ uar_mitigation_dir }}/{{ item }}.bpf.o"
+          loop: "{{ uar_mitigation_programs }}"
+
+        - name: Check that the BPF LSM is active
+          ansible.builtin.command: cat /sys/kernel/security/lsm
+          register: uar_mitigation_lsm
+          changed_when: false
+          failed_when: "'bpf' not in uar_mitigation_lsm.stdout.split(',')"
+
+        - name: Mount the BPF file system
+          ansible.builtin.shell: mountpoint -q /sys/fs/bpf || { mount -t bpf bpf /sys/fs/bpf && echo mounted; }
+          register: uar_mitigation_bpffs
+          changed_when: "'mounted' in uar_mitigation_bpffs.stdout"
+
+        - name: Load and attach BPF programs
+          ansible.builtin.command:
+            cmd: bpftool prog load {{ uar_mitigation_dir }}/{{ item }}.bpf.o /sys/fs/bpf/{{ item }} autoattach
+            creates: /sys/fs/bpf/{{ item }}
+          loop: "{{ uar_mitigation_programs }}"
+
+    - name: Test IPV6_ADDRFORM / TCP_DEFER_ACCEPT as an unprivileged user
+      ansible.builtin.command: /usr/bin/python3 {{ uar_mitigation_dir }}/test_unwanted_opts.py
+      become_user: "{{ uar_mitigation_test_user }}"
+      register: uar_mitigation_test_opts
+      changed_when: false
+      failed_when: >-
+        uar_mitigation_test_opts.rc != 0
+        or uar_mitigation_test_opts.stdout_lines | length != 4
+        or uar_mitigation_test_opts.stdout_lines
+           | reject('search', 'Operation not permitted') | list | length > 0
+      when: "'block_unwanted_opts' in uar_mitigation_programs"
+
+    - name: Test connect(AF_UNSPEC) on TCP sockets as an unprivileged user
+      ansible.builtin.command: /usr/bin/python3 {{ uar_mitigation_dir }}/test_tcp_unspec.py
+      become_user: "{{ uar_mitigation_test_user }}"
+      register: uar_mitigation_test_unspec
+      changed_when: false
+      failed_when: >-
+        uar_mitigation_test_unspec.rc != 0
+        or uar_mitigation_test_unspec.stdout_lines
+           | select('search', ' TCP: ') | list | length != 2
+        or uar_mitigation_test_unspec.stdout_lines
+           | select('search', ' TCP: ')
+           | reject('search', 'Operation not permitted') | list | length > 0
+      when: "'block_tcp_unspec' in uar_mitigation_programs"
+
+- name: Remove UAR mitigation
+  when: uar_mitigation_state == "absent"
+  block:
+    # Removing the pin detaches the program
+    - name: Unload UAR mitigation programs
+      ansible.builtin.file:
+        path: /sys/fs/bpf/{{ item }}
+        state: absent
+      loop: "{{ uar_mitigation_programs }}"
+
+    - name: Remove UAR mitigation directory
+      ansible.builtin.file:
+        path: "{{ uar_mitigation_dir }}"
+        state: absent

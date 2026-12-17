@@ -1,0 +1,25 @@
+---
+# BPF LSM mitigation for the Linux kernel "Use-After-Rebirth" (UAR)
+# vulnerabilities, see https://github.com/usegalaxy-eu/issues/issues/1143
+#
+# The nodes are stateless: a reboot drops the loaded programs, and the next
+# playbook run loads them again. Set to "absent" once all nodes run a fixed
+# kernel, to detach the programs from nodes that have not rebooted since.
+uar_mitigation_state: present
+
+uar_mitigation_dir: /usr/local/lib/uar-mitigation
+
+# BPF programs to build and load, from files/<name>.bpf.c
+#   block_unwanted_opts: cases 1-4, 6-7 (IPV6_ADDRFORM, TCP_DEFER_ACCEPT)
+#   block_tcp_unspec:    case 5 (connect() with AF_UNSPEC on TCP sockets)
+uar_mitigation_programs:
+  - block_unwanted_opts
+  - block_tcp_unspec
+
+uar_mitigation_packages:
+  - bpftool
+  - libbpf-devel
+  - clang
+
+# Unprivileged user used to check that the mitigation is in effect
+uar_mitigation_test_user: nobody
