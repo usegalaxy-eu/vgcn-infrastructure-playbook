@@ -5,6 +5,7 @@
 - Add HTCondor Token for EU
 - Install AutoFS and configure mountpoints
 - Add a Telegraf `output.conf` with Galaxy Europe's Telegraf credentials
+- Load BPF LSM mitigations for the Linux kernel "UAR" vulnerabilities (`usegalaxy_eu.cve` role, see usegalaxy-eu/issues#1143)
 ## Requirements
 - Vault password
 - Mountpoints variables from https://github.com/usegalaxy-eu/mounts
