@@ -23,3 +23,6 @@ roles:
   - src: https://github.com/galaxyproject/ansible-cvmfs
     name: galaxyproject.cvmfs
     version: db5304d680b6c5467e9efd7dd60383ed039a7e46
+  - name: usegalaxy_eu.cve
+    src: https://github.com/usegalaxy-eu/ansible-usegalaxy-cve
+    version: main
